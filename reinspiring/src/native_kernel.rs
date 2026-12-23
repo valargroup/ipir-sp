@@ -296,6 +296,78 @@ pub(crate) fn dot_i32_rows4(a: &[i32], b: &[u64]) -> [u64; 4] {
     }
     std::array::from_fn(|r| dot_i32(&a[r * b.len()..(r + 1) * b.len()], b))
 }
+
+/// Decode four signed 40-bit entries from one 5-word `u32` block
+/// (four low 32-bit words followed by one word packing four signed high bytes).
+#[inline]
+pub(crate) fn decode_i40_block(blk: &[u32; 5]) -> [i64; 4] {
+    let hi4 = blk[4];
+    [
+        (u64::from(blk[0]) | (((hi4 as i8 as i64) as u64) << 32)) as i64,
+        (u64::from(blk[1]) | ((((hi4 >> 8) as i8 as i64) as u64) << 32)) as i64,
+        (u64::from(blk[2]) | ((((hi4 >> 16) as i8 as i64) as u64) << 32)) as i64,
+        (u64::from(blk[3]) | ((((hi4 >> 24) as i8 as i64) as u64) << 32)) as i64,
+    ]
+}
+
+/// Decode one signed 40-bit entry from block-of-4 packed `u32` storage.
+#[inline]
+pub(crate) fn read_i40(blocks: &[u32], index: usize) -> i64 {
+    let base = (index / 4) * 5;
+    let lane = index & 3;
+    let lo = u64::from(blocks[base + lane]);
+    let hi = (((blocks[base + 4] >> (lane * 8)) as i8 as i64) as u64) << 32;
+    (lo | hi) as i64
+}
+
+pub(crate) fn dot_i40(a: &[u32], b: &[u64]) -> u64 {
+    assert_eq!(b.len() % 4, 0);
+    assert_eq!(a.len(), (b.len() / 4) * 5);
+    let mut s0 = 0u64;
+    let mut s1 = 0u64;
+    let mut s2 = 0u64;
+    let mut s3 = 0u64;
+    for (blk, y) in a.chunks_exact(5).zip(b.chunks_exact(4)) {
+        let vals = decode_i40_block(blk.try_into().unwrap());
+        s0 = s0.wrapping_add((vals[0] as u64).wrapping_mul(y[0]));
+        s1 = s1.wrapping_add((vals[1] as u64).wrapping_mul(y[1]));
+        s2 = s2.wrapping_add((vals[2] as u64).wrapping_mul(y[2]));
+        s3 = s3.wrapping_add((vals[3] as u64).wrapping_mul(y[3]));
+    }
+    s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3))
+}
+
+pub(crate) fn dot_i40_rows4(a: &[u32], stride_u32: usize, b: &[u64]) -> [u64; 4] {
+    assert_eq!(b.len() % 4, 0);
+    assert_eq!(stride_u32, (b.len() / 4) * 5);
+    assert_eq!(a.len(), 4 * stride_u32);
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq") {
+        // SAFETY: features verified, four complete rows and validated stride.
+        return unsafe { x86::i40_rows4_512(a, stride_u32, b) };
+    }
+    let mut sums = [0u64; 4];
+    let groups = b.len() / 4;
+    for g in 0..groups {
+        let y0 = b[g * 4];
+        let y1 = b[g * 4 + 1];
+        let y2 = b[g * 4 + 2];
+        let y3 = b[g * 4 + 3];
+        let off = g * 5;
+        for (r, sum) in sums.iter_mut().enumerate() {
+            let blk: &[u32; 5] = a[r * stride_u32 + off..r * stride_u32 + off + 5]
+                .try_into()
+                .unwrap();
+            let vals = decode_i40_block(blk);
+            *sum = sum
+                .wrapping_add((vals[0] as u64).wrapping_mul(y0))
+                .wrapping_add((vals[1] as u64).wrapping_mul(y1))
+                .wrapping_add((vals[2] as u64).wrapping_mul(y2))
+                .wrapping_add((vals[3] as u64).wrapping_mul(y3));
+        }
+    }
+    sums
+}
 pub(crate) fn supports_packed() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -445,6 +517,52 @@ mod x86 {
                 _mm512_storeu_si512(words.as_mut_ptr().cast(), sum);
             }
             let tail = super::scalar_i32(&a[r * n + end..(r + 1) * n], &b[end..]);
+            words.into_iter().fold(tail, u64::wrapping_add)
+        })
+    }
+    #[target_feature(enable = "avx512f,avx512dq")]
+    pub(super) unsafe fn i40_rows4_512(a: &[u32], stride_u32: usize, b: &[u64]) -> [u64; 4] {
+        let n = b.len();
+        let groups = n / 8;
+        let end = groups * 8;
+        let mut sums = [_mm512_setzero_si512(); 4];
+        for g in 0..groups {
+            // SAFETY: g * 8 + 8 <= end <= n.
+            let y = unsafe { _mm512_loadu_si512(b.as_ptr().add(g * 8).cast()) };
+            let off = g * 10;
+            for (r, sum) in sums.iter_mut().enumerate() {
+                // SAFETY: each row holds `stride_u32 == (n / 4) * 5 >= g * 10 + 10` words.
+                let (lo_vec, hi_bytes) = unsafe {
+                    let p = a.as_ptr().add(r * stride_u32 + off);
+                    let lo0 = _mm_loadu_si128(p.cast());
+                    let lo1 = _mm_loadu_si128(p.add(5).cast());
+                    let lo256 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo0), lo1);
+                    let hi0 = u64::from(*p.add(4));
+                    let hi1 = u64::from(*p.add(9));
+                    let hi64 = hi0 | (hi1 << 32);
+                    (
+                        _mm512_cvtepu32_epi64(lo256),
+                        _mm512_cvtepi8_epi64(_mm_cvtsi64_si128(hi64 as i64)),
+                    )
+                };
+                let x = _mm512_or_si512(lo_vec, _mm512_slli_epi64::<32>(hi_bytes));
+                *sum = _mm512_add_epi64(*sum, _mm512_mullo_epi64(x, y));
+            }
+        }
+        std::array::from_fn(|r| {
+            let mut words = [0u64; 8];
+            // SAFETY: `words` holds one full 512-bit vector.
+            unsafe {
+                _mm512_storeu_si512(words.as_mut_ptr().cast(), sums[r]);
+            }
+            let tail = if end < n {
+                super::dot_i40(
+                    &a[r * stride_u32 + groups * 10..(r + 1) * stride_u32],
+                    &b[end..],
+                )
+            } else {
+                0
+            };
             words.into_iter().fold(tail, u64::wrapping_add)
         })
     }
@@ -1149,6 +1267,82 @@ mod tests {
                 unsafe {
                     assert_eq!(x86::u8_dot_512(&e, &b), expected8);
                 }
+            }
+        }
+    }
+    #[test]
+    fn packed40_kernels_match_i128_oracle_at_signed_bounds_and_tails() {
+        let pack = |vals: &[i64]| -> Vec<u32> {
+            assert_eq!(vals.len() % 4, 0);
+            let mut out = Vec::with_capacity((vals.len() / 4) * 5);
+            for grp in vals.chunks_exact(4) {
+                let mut hi4 = 0u32;
+                for (lane, &v) in grp.iter().enumerate() {
+                    let u = v as u64;
+                    out.push(u as u32);
+                    hi4 |= (((u >> 32) as u8) as u32) << (lane * 8);
+                }
+                out.push(hi4);
+            }
+            out
+        };
+        let samples = [
+            -(1i64 << 39),
+            (1i64 << 39) - 1,
+            -1i64,
+            0i64,
+            1i64,
+            (0x7fi64 << 32) | 0xdead_beef,
+            ((-0x80i64) << 32) | 0x1234_5678,
+            (0x01i64 << 32) | 0xffff_ffff,
+            ((-0x01i64) << 32),
+        ];
+        for n in [0usize, 4, 8, 12, 16, 20, 36, 68] {
+            let stride = (n / 4) * 5;
+            let mut rows_i64 = Vec::with_capacity(4 * n);
+            let mut packed_rows = Vec::with_capacity(4 * stride);
+            for r in 0..4 {
+                let row: Vec<i64> = (0..n)
+                    .map(|c| samples[(r * 5 + c * 3 + (c & 3)) % samples.len()])
+                    .collect();
+                let packed = pack(&row);
+                for (i, &v) in row.iter().enumerate() {
+                    assert_eq!(read_i40(&packed, i), v, "read_i40 n={n} r={r} i={i}");
+                }
+                rows_i64.extend_from_slice(&row);
+                packed_rows.extend_from_slice(&packed);
+            }
+            let b: Vec<u64> = (0..n)
+                .map(|i| match i % 5 {
+                    0 => u64::MAX,
+                    1 => 1u64 << 63,
+                    2 => 0,
+                    3 => 1,
+                    _ => (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                })
+                .collect();
+            let expected: [u64; 4] = std::array::from_fn(|r| {
+                let sum: i128 = rows_i64[r * n..(r + 1) * n]
+                    .iter()
+                    .zip(&b)
+                    .map(|(&x, &y)| (x as i128) * (y as i128))
+                    .sum();
+                sum as u64
+            });
+            for r in 0..4 {
+                assert_eq!(
+                    dot_i40(&packed_rows[r * stride..(r + 1) * stride], &b),
+                    expected[r],
+                    "dot_i40 n={n} r={r}"
+                );
+            }
+            assert_eq!(dot_i40_rows4(&packed_rows, stride, &b), expected, "n={n}");
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq")
+            {
+                // SAFETY: features verified; four full packed40 rows and matching b.
+                let got = unsafe { x86::i40_rows4_512(&packed_rows, stride, &b) };
+                assert_eq!(got, expected, "i40_rows4_512 n={n}");
             }
         }
     }

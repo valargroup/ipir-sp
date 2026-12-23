@@ -10,11 +10,15 @@ pub(crate) enum Words {
         bits: usize,
         data: crate::prepared_native::Storage<u8>,
     },
+    /// Signed 40-bit entries stored in 4-entry blocks of 5 `u32` words
+    /// (4 low 32-bit words followed by 1 word packing four signed high bytes).
+    Packed40(crate::prepared_native::Storage<u32>),
     Wide(crate::prepared_native::Storage<i64>),
 }
 
 /// Signed word width chosen for a compiled matrix. Selection depends on the
-/// actual entry bound and on host SIMD support (packed widths need AVX-512 VBMI).
+/// actual entry bound and on host SIMD support (packed 27/28-bit widths need
+/// AVX-512 VBMI; 40-bit storage is portable and 4-byte aligned).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum NativeMatrixStorage {
@@ -24,6 +28,8 @@ pub enum NativeMatrixStorage {
     Packed28,
     /// Signed 32-bit words.
     I32,
+    /// Signed 40-bit entries, 5 bytes each in 4-entry `u32` blocks.
+    Packed40,
     /// Signed 64-bit words.
     I64,
 }
@@ -34,6 +40,7 @@ impl NativeMatrixStorage {
             Self::Packed27 => "packed27",
             Self::Packed28 => "packed28",
             Self::I32 => "i32",
+            Self::Packed40 => "packed40",
             Self::I64 => "i64",
         }
     }
@@ -72,6 +79,7 @@ impl NativeMatrix {
         }
         let mut cols = 0usize;
         let mut narrow = true;
+        let mut fits40 = true;
         let mut fits27 = true;
         let mut packed28 =
             q.is_power_of_two() && rows % 4 == 0 && crate::native_kernel::supports_packed();
@@ -97,6 +105,7 @@ impl NativeMatrix {
                 }
                 let signed = centered(x, q);
                 narrow &= i32::try_from(signed).is_ok();
+                fits40 &= (-(1i128 << 39)..(1i128 << 39)).contains(&signed);
                 fits27 &= (-(1i128 << 26)..(1i128 << 26)).contains(&signed);
                 packed28 &= (-(1i128 << 27)..(1i128 << 27)).contains(&signed);
             }
@@ -150,6 +159,35 @@ impl NativeMatrix {
                 }
             });
             Words::Narrow(out.into())
+        } else if fits40 && cols % 4 == 0 {
+            let stride = (cols / 4) * 5;
+            let words_len = rows.checked_mul(stride).ok_or_else(|| {
+                ReinspiringError::InvalidParams("packed40 matrix size overflow".into())
+            })?;
+            let mut out = vec![0u32; words_len];
+            out.par_chunks_mut(stride)
+                .enumerate()
+                .for_each(|(r, row_dst)| {
+                    let mut group_idx = 0usize;
+                    let mut lane = 0usize;
+                    let mut hi4 = 0u32;
+                    for block in &blocks {
+                        for &x in &block.data[r * block.cols..(r + 1) * block.cols] {
+                            let v = centered(x, q) as i64 as u64;
+                            row_dst[group_idx * 5 + lane] = v as u32;
+                            hi4 |= (((v >> 32) as u8) as u32) << (lane * 8);
+                            lane += 1;
+                            if lane == 4 {
+                                row_dst[group_idx * 5 + 4] = hi4;
+                                group_idx += 1;
+                                lane = 0;
+                                hi4 = 0;
+                            }
+                        }
+                    }
+                    debug_assert_eq!(lane, 0);
+                });
+            Words::Packed40(out.into())
         } else {
             let mut out = vec![0i64; count];
             out.par_chunks_mut(cols).enumerate().for_each(|(r, row)| {
@@ -179,6 +217,7 @@ impl NativeMatrix {
             Words::Packed { bits: 27, .. } => NativeMatrixStorage::Packed27,
             Words::Packed { .. } => NativeMatrixStorage::Packed28,
             Words::Narrow(_) => NativeMatrixStorage::I32,
+            Words::Packed40(_) => NativeMatrixStorage::Packed40,
             Words::Wide(_) => NativeMatrixStorage::I64,
         }
     }
@@ -209,6 +248,18 @@ impl NativeMatrix {
                 .par_chunks(65536)
                 .map(|part| part.iter().fold((0, 0), |acc, &v| fold(acc, v as i64)))
                 .reduce(|| (0, 0), merge),
+            Words::Packed40(x) => x
+                .par_chunks(5 * 16384)
+                .map(|part| {
+                    let mut acc = (0i64, 0i64);
+                    for blk in part.chunks_exact(5) {
+                        for v in crate::native_kernel::decode_i40_block(blk.try_into().unwrap()) {
+                            acc = fold(acc, v);
+                        }
+                    }
+                    acc
+                })
+                .reduce(|| (0, 0), merge),
             Words::Wide(x) => x
                 .par_chunks(65536)
                 .map(|part| part.iter().fold((0, 0), |acc, &v| fold(acc, v)))
@@ -221,6 +272,7 @@ impl NativeMatrix {
         match &self.words {
             Words::Narrow(x) => x.len() * 4,
             Words::Packed { data: x, .. } => x.len(),
+            Words::Packed40(x) => x.len() * 4,
             Words::Wide(x) => x.len() * 8,
         }
     }
@@ -235,6 +287,10 @@ impl NativeMatrix {
             Words::Narrow(x) => x
                 .par_chunks(65536)
                 .map(|part| part.iter().fold(0i32, |s, &x| s ^ x) as u32 as u64)
+                .reduce(|| 0, |a, b| a ^ b),
+            Words::Packed40(x) => x
+                .par_chunks(65536)
+                .map(|part| part.iter().fold(0u32, |s, &x| s ^ x) as u64)
                 .reduce(|| 0, |a, b| a ^ b),
             Words::Wide(x) => x
                 .par_chunks(65536)
@@ -258,6 +314,12 @@ impl NativeMatrix {
             }
             Words::Narrow(x) => {
                 for (dst, &v) in m.data.iter_mut().zip(x) {
+                    *dst = (v as i128).rem_euclid(self.q as i128) as u64;
+                }
+            }
+            Words::Packed40(x) => {
+                for (i, dst) in m.data.iter_mut().enumerate() {
+                    let v = crate::native_kernel::read_i40(x, i);
                     *dst = (v as i128).rem_euclid(self.q as i128) as u64;
                 }
             }
@@ -324,9 +386,35 @@ impl NativeMatrix {
             });
             return Ok(out);
         }
+        if let Words::Packed40(x) = &self.words {
+            let stride = (self.cols / 4) * 5;
+            out.par_chunks_mut(4).enumerate().for_each(|(tile, dst)| {
+                let start = tile * 4 * stride;
+                if dst.len() == 4 {
+                    let sums = crate::native_kernel::dot_i40_rows4(
+                        &x[start..start + 4 * stride],
+                        stride,
+                        y,
+                    );
+                    for (dst, sum) in dst.iter_mut().zip(sums) {
+                        *dst = sum & (self.q - 1);
+                    }
+                } else {
+                    for (r, dst) in dst.iter_mut().enumerate() {
+                        *dst = crate::native_kernel::dot_i40(
+                            &x[start + r * stride..start + (r + 1) * stride],
+                            y,
+                        ) & (self.q - 1);
+                    }
+                }
+            });
+            return Ok(out);
+        }
         out.par_iter_mut().enumerate().for_each(|(r, dst)| {
             *dst = match &self.words {
-                Words::Packed { .. } => unreachable!("packed path handled above"),
+                Words::Packed { .. } | Words::Packed40(_) => {
+                    unreachable!("packed path handled above")
+                }
                 Words::Narrow(x) => {
                     crate::native_kernel::dot_i32(&x[r * self.cols..(r + 1) * self.cols], y)
                 }
@@ -356,6 +444,20 @@ impl NativeMatrix {
                     let sum = limbs.iter().enumerate().fold(0i128, |s, (j, limb)| {
                         s + ((crate::native_kernel::dot_i32(row, limb) as i64 as i128) << (j * 16))
                     });
+                    *dst = sum.rem_euclid(self.q as i128) as u64;
+                });
+            }
+            Words::Packed40(x) => {
+                let stride = (self.cols / 4) * 5;
+                out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+                    let row = &x[r * stride..(r + 1) * stride];
+                    let mut sum = 0i128;
+                    for (blk, ys) in row.chunks_exact(5).zip(y.chunks_exact(4)) {
+                        let vals = crate::native_kernel::decode_i40_block(blk.try_into().unwrap());
+                        for lane in 0..4 {
+                            sum += (vals[lane] as i128) * (ys[lane] as i128);
+                        }
+                    }
                     *dst = sum.rem_euclid(self.q as i128) as u64;
                 });
             }
@@ -403,7 +505,9 @@ mod tests {
                 (1 << 27) + 1,
                 1 << 31,
                 (1 << 31) + 1,
-                1 << 33,
+                1i64 << 33,
+                1i64 << 39,
+                (1i64 << 39) + 1,
             ] {
                 let mut blocks = vec![];
                 for cols in [3, 5, 8] {
@@ -437,8 +541,10 @@ mod tests {
                     .collect();
                 assert_eq!(m.multiply(&y).unwrap(), sums);
                 assert_eq!(m.magnitude_bits(), signed_width(-bound, bound - 1));
-                let expected_storage = if bound > (1 << 31) {
+                let expected_storage = if bound > (1i64 << 39) {
                     NativeMatrixStorage::I64
+                } else if bound > (1 << 31) {
+                    NativeMatrixStorage::Packed40
                 } else if bound > (1 << 27) || !crate::native_kernel::supports_packed() {
                     NativeMatrixStorage::I32
                 } else if bound <= (1 << 26) {
@@ -447,6 +553,9 @@ mod tests {
                     NativeMatrixStorage::Packed28
                 };
                 assert_eq!(m.storage(), expected_storage, "rows={rows} bound={bound}");
+                if bound > (1i64 << 31) && bound <= (1i64 << 39) {
+                    assert_eq!(m.storage_bytes(), rows * 16 * 5);
+                }
                 if bound > (1 << 27) {
                     assert!(!matches!(m.words, Words::Packed { .. }));
                 } else if crate::native_kernel::supports_packed() {
@@ -467,6 +576,60 @@ mod tests {
         assert_eq!(signed_width(-(1 << 26) - 1, 0), 28);
         assert_eq!(signed_width(0, 1 << 26), 28);
         assert_eq!(signed_width(i64::MIN, i64::MAX), 64);
+    }
+
+    #[test]
+    fn packed40_odd_rows_cols_and_odd_modulus_match_exact_oracle() {
+        for q in [1u64 << 54, (1u64 << 42) + 15] {
+            for rows in [1usize, 3, 4, 5, 7, 8] {
+                for cols in [4usize, 8, 12, 20] {
+                    let mut raw = PackingMatrix::zero(rows, cols, q);
+                    let samples = [
+                        (1i64 << 39) - 1,
+                        -(1i64 << 39),
+                        (1i64 << 35) + 0x1234_5678,
+                        -((1i64 << 35) + 0x8765_4321),
+                        -1,
+                        0,
+                        1,
+                    ];
+                    for (i, x) in raw.data.iter_mut().enumerate() {
+                        let v = samples[(i * 7 + i / cols) % samples.len()];
+                        *x = (v as i128).rem_euclid(q as i128) as u64;
+                    }
+                    let m = NativeMatrix::from_compiled(raw.clone()).unwrap();
+                    assert_eq!(m.storage(), NativeMatrixStorage::Packed40);
+                    assert_eq!(m.storage_bytes(), rows * cols * 5);
+                    assert_eq!(m.to_compiled().data, raw.data);
+                    let y: Vec<u64> = (0..cols)
+                        .map(|c| ((c as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (q - 1)) % q)
+                        .collect();
+                    let expected: Vec<u64> = raw
+                        .data
+                        .chunks_exact(cols)
+                        .map(|row| {
+                            let sum: i128 = row
+                                .iter()
+                                .zip(&y)
+                                .map(|(&a, &b)| centered(a, q) * (b as i128))
+                                .sum();
+                            sum.rem_euclid(q as i128) as u64
+                        })
+                        .collect();
+                    assert_eq!(
+                        m.multiply(&y).unwrap(),
+                        expected,
+                        "q={q} rows={rows} cols={cols}"
+                    );
+                }
+            }
+        }
+        // When cols is not divisible by 4, values exceeding i32 fall back to I64.
+        let q = 1u64 << 54;
+        let mut non_mult4 = PackingMatrix::zero(4, 6, q);
+        non_mult4.data[0] = 1u64 << 35;
+        let m = NativeMatrix::from_compiled(non_mult4).unwrap();
+        assert_eq!(m.storage(), NativeMatrixStorage::I64);
     }
 
     #[test]

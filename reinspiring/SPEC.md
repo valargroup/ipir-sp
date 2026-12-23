@@ -87,16 +87,21 @@ only two inverse transforms regardless of limb count.
 
 Native H' stores each centered entry exactly: signed 27- or 28-bit packed storage
 when its range and geometry permit AVX-512/VBMI decoding, otherwise i32 when
-all entries fit, otherwise i64. Its dimensions and words are private. Packed
-storage requires a power-of-two modulus, rows divisible by four, and columns
-divisible by eight; eight extra bytes bound SIMD and scalar decoding loads. The i32
-path dispatches to AVX-512 or AVX2 on supported x86 hosts, with a wrapping scalar
-fallback. The packed AVX-512 kernel processes eight coefficients per vector and
-eight rows together, with four-row fallback when needed by the row count. It
-shares uploaded-key loads while keeping sixteen independent accumulators. All sums wrap,
-which is exact because q divides 2^64. Tails, negative coefficients and carry
-boundaries are checked against scalar integer arithmetic. Parallelism follows
-the caller's Rayon pool.
+all entries fit, otherwise signed 40-bit packed storage (`Packed40`, four
+40-bit entries in five 4-byte-aligned `u32` words) when entries fit `[-2^39, 2^39)`
+and columns are divisible by four, otherwise i64. Its dimensions and words are
+private. Packed 27/28-bit storage requires a power-of-two modulus, rows divisible
+by four, and columns divisible by eight; eight extra bytes bound SIMD and scalar
+decoding loads. The i32 path dispatches to AVX-512 or AVX2 on supported x86 hosts,
+with a wrapping scalar fallback. The `Packed40` path dispatches to a 4-row
+AVX-512F/DQ kernel on supported x86 hosts, with a portable wrapping fallback for
+power-of-two moduli and an exact `i128` path for odd moduli. The packed AVX-512
+kernel processes eight coefficients per vector and eight rows together, with
+four-row fallback when needed by the row count. It shares uploaded-key loads
+while keeping sixteen independent accumulators. All sums wrap, which is exact
+because q divides 2^64. Tails, negative coefficients and carry boundaries are
+checked against scalar integer arithmetic. Parallelism follows the caller's Rayon
+pool.
 
 For the IPIR-SP database scan, AVX-512 VNNI uses signed radix-256 query digits
 and unsigned database bytes. Each 16-column tile stores four rows per column,
@@ -149,8 +154,15 @@ distinct from gadget digit width.
 - RNR2: two-mask response body with the same coefficient count as RNR1.
 - RNP2: two full-precision public masks per output block. The client decodes
   each body under `s` and `τ_-1(s)`.
-- RNMAP002: two-mask prepared artifact; it stores both masks and no leftover
-  K_h transforms.
+- RNMAP001: one-mask prepared artifact storing 4- or 8-byte matrix words and
+  leftover K_h transforms.
+- RNMAP002: two-mask prepared artifact storing both masks, 4- or 8-byte matrix
+  words, and no leftover K_h transforms.
+- RNMAP003: one-mask prepared artifact allowing 5-byte `Packed40` matrix blocks
+  (four signed 40-bit entries per five 4-byte-aligned `u32` words) alongside
+  4- and 8-byte blocks.
+- RNMAP004: two-mask prepared artifact allowing 5-byte `Packed40` matrix blocks
+  alongside 4- and 8-byte blocks.
 
 Dimensions and profile are locally known, not read from attacker-controlled
 length fields. Setup/request digests prevent accidental mix-ups and stale
