@@ -1,4 +1,4 @@
-use crate::{FirstDimKernel, ToU64};
+use crate::{backend::validate_power_of_two, FirstDimKernel, KernelError, ToU64};
 use rayon::prelude::*;
 use spiral_rs::arith::barrett_reduction_u128;
 
@@ -24,10 +24,13 @@ pub const DEFAULT_CHUNK_ROWS: usize = 1 << 16;
 
 /// Portable YPIR-style first-dimension kernel.
 ///
-/// This kernel follows YPIR's first-pass loop structure: split each `u64` query
-/// coefficient into low/high 32-bit limbs, sweep row chunks before columns,
-/// accumulate products in `u64` over a bounded row window, and perform one
-/// Barrett reduction per window instead of per database element.
+/// For odd-modulus RLWE queries (`multiply_query`), this kernel splits each
+/// `u64` query coefficient into low/high 32-bit limbs, sweeps row chunks of up
+/// to `chunk_rows`, and performs one Barrett reduction per chunk. For
+/// power-of-two moduli (`try_multiply_power_of_two`), `chunk_rows` is unused:
+/// wrapping arithmetic is exact modulo `2^k` and evaluates columns in parallel
+/// with rayon, using a 32-bit wrapping path when shifted queries fit in 32
+/// bits of precision.
 ///
 /// The implementation is safe Rust and uses no architecture intrinsics. Column
 /// bands are evaluated in parallel with rayon: the database is column-major, so
@@ -71,6 +74,53 @@ impl<T> FirstDimKernel<T> for ChunkedSplitKernel
 where
     T: Copy + ToU64,
 {
+    fn try_multiply_power_of_two(
+        &self,
+        q: u64,
+        db: &[T],
+        rows: usize,
+        cols: usize,
+        query: &[u64],
+        out: &mut [u64],
+    ) -> Result<(), KernelError> {
+        validate_power_of_two(q, db.len(), rows, cols, query, out)?;
+
+        let mask = q - 1;
+
+        // Query coefficients are server-visible LWE ciphertexts; branching on
+        // shared zero low bits reveals no client secret.
+        let or_all = query.iter().fold(0u64, |acc, &x| acc | x);
+        if or_all == 0 {
+            out.fill(0);
+            return Ok(());
+        }
+
+        // When every query coefficient shares at least `shift` trailing zero
+        // bits such that the remaining precision fits in 32 bits (for example,
+        // 28-bit P8 dithered queries shifted left by 26 bits into q = 2^54),
+        // wrapping u32 arithmetic is exact modulo q.
+        if T::MAX_VALUE <= u32::MAX as u64 {
+            let shift = or_all.trailing_zeros();
+            if q.trailing_zeros().saturating_sub(shift) <= 32 {
+                let shifted_query: Vec<u32> = query.iter().map(|&x| (x >> shift) as u32).collect();
+                out.par_iter_mut()
+                    .zip(db.par_chunks_exact(rows))
+                    .for_each(|(dst, col)| {
+                        let sum = dot_wrapping_u32(col, &shifted_query);
+                        *dst = (u64::from(sum) << shift) & mask;
+                    });
+                return Ok(());
+            }
+        }
+
+        out.par_iter_mut()
+            .zip(db.par_chunks_exact(rows))
+            .for_each(|(dst, col)| {
+                *dst = dot_wrapping_u64(col, query) & mask;
+            });
+        Ok(())
+    }
+
     fn multiply_query(
         &self,
         rlwe: &inspiring::RlweParams,
@@ -132,6 +182,23 @@ where
             row_start = row_end;
         }
     }
+}
+
+// Plain fold lets LLVM widen to full SIMD lanes (for example, 8x NEON mla.4s
+// on aarch64 or AVX2 vpmulld when target-cpu enables it); manual 4-way unrolling
+// constrained LLVM to 4-lane chains.
+#[inline]
+fn dot_wrapping_u32<T: Copy + ToU64>(col: &[T], query: &[u32]) -> u32 {
+    col.iter().zip(query).fold(0u32, |sum, (&c, &q)| {
+        sum.wrapping_add((c.to_u64() as u32).wrapping_mul(q))
+    })
+}
+
+#[inline]
+fn dot_wrapping_u64<T: Copy + ToU64>(col: &[T], query: &[u64]) -> u64 {
+    col.iter().zip(query).fold(0u64, |sum, (&c, &q)| {
+        sum.wrapping_add(c.to_u64().wrapping_mul(q))
+    })
 }
 
 fn add_mod(lhs: u64, rhs: u64, modulus: u64) -> u64 {

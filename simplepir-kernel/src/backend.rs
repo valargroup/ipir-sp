@@ -122,17 +122,7 @@ where
         query: &[u64],
         out: &mut [u64],
     ) -> Result<(), KernelError> {
-        if !q.is_power_of_two()
-            || q < 2
-            || rows == 0
-            || cols == 0
-            || rows.checked_mul(cols) != Some(db.len())
-            || query.len() != rows
-            || out.len() != cols
-            || query.iter().any(|&x| x >= q)
-        {
-            return Err(KernelError("invalid native matrix/query shape".into()));
-        }
+        validate_power_of_two(q, db.len(), rows, cols, query, out)?;
         use rayon::prelude::*;
         out.par_iter_mut()
             .zip(db.par_chunks_exact(rows))
@@ -178,4 +168,26 @@ where
         element_max: u64,
         out: &mut [u64],
     );
+}
+
+pub(crate) fn validate_power_of_two(
+    q: u64,
+    db_len: usize,
+    rows: usize,
+    cols: usize,
+    query: &[u64],
+    out: &[u64],
+) -> Result<(), KernelError> {
+    if !q.is_power_of_two()
+        || q < 2
+        || rows == 0
+        || cols == 0
+        || rows.checked_mul(cols) != Some(db_len)
+        || query.len() != rows
+        || out.len() != cols
+        || query.iter().any(|&x| x >= q)
+    {
+        return Err(KernelError("invalid native matrix/query shape".into()));
+    }
+    Ok(())
 }

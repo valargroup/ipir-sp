@@ -1,14 +1,16 @@
-use crate::FirstDimKernel;
+use crate::{backend::validate_power_of_two, FirstDimKernel, KernelError};
 use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 use spiral_rs::arith::barrett_reduction_u128;
 
 /// AVX512 first-dimension kernel specialized for `u16` database columns.
 ///
-/// This mirrors YPIR's explicit first-pass shape for the production nullifier
-/// database: process eight rows per vector, split each `u64` query coefficient
-/// into 32-bit limbs, multiply by widened `u16` plaintexts, and reduce once per
-/// row chunk. Call [`Self::is_supported`] before using it on arbitrary hosts.
+/// For odd-modulus RLWE queries (`multiply_query`), this mirrors YPIR's
+/// split-limb pass with delayed Barrett reduction controlled by `chunk_rows`.
+/// For power-of-two moduli (`try_multiply_power_of_two`), it dispatches to
+/// AVX-512 VNNI (for `q <= 2^56`), AVX-512DQ, or AVX-512F without `chunk_rows`
+/// delay windows, and falls back to [`crate::ChunkedSplitKernel`] when AVX-512F
+/// is unavailable. Call [`Self::is_supported`] before calling `multiply_query`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct U16Avx512Kernel {
     /// Rows per delayed-reduction window. Rounded down to a multiple of eight
@@ -46,6 +48,84 @@ impl U16Avx512Kernel {
 }
 
 impl FirstDimKernel<u16> for U16Avx512Kernel {
+    fn try_multiply_power_of_two(
+        &self,
+        q: u64,
+        db: &[u16],
+        rows: usize,
+        cols: usize,
+        query: &[u64],
+        out: &mut [u64],
+    ) -> Result<(), KernelError> {
+        validate_power_of_two(q, db.len(), rows, cols, query, out)?;
+        if !Self::is_supported() {
+            return crate::ChunkedSplitKernel::default()
+                .try_multiply_power_of_two(q, db, rows, cols, query, out);
+        }
+
+        let mask = q - 1;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Query coefficients are server-visible LWE ciphertexts; skipping
+            // shared zero low byte planes reveals no client secret.
+            if q <= (1u64 << 56)
+                && std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512vnni")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512dq")
+            {
+                let (digits, kept_limbs, skip) = byte_digits_flat(query, q);
+                let base = 8 * skip as u32;
+                let q_bits = q.trailing_zeros();
+                out.par_iter_mut()
+                    .zip(db.par_chunks_exact(rows))
+                    .for_each(|(dst, col)| {
+                        // SAFETY: AVX-512F/DQ/BW/VNNI verified above; slices have equal length `rows`.
+                        let sum = unsafe {
+                            match kept_limbs {
+                                1 => u16_dot_vnni::<1>(col, query, &digits, base, q_bits),
+                                2 => u16_dot_vnni::<2>(col, query, &digits, base, q_bits),
+                                3 => u16_dot_vnni::<3>(col, query, &digits, base, q_bits),
+                                4 => u16_dot_vnni::<4>(col, query, &digits, base, q_bits),
+                                5 => u16_dot_vnni::<5>(col, query, &digits, base, q_bits),
+                                6 => u16_dot_vnni::<6>(col, query, &digits, base, q_bits),
+                                7 => u16_dot_vnni::<7>(col, query, &digits, base, q_bits),
+                                _ => unreachable!("validated radix-256 limb count"),
+                            }
+                        };
+                        *dst = sum & mask;
+                    });
+                return Ok(());
+            }
+
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512dq")
+            {
+                out.par_iter_mut()
+                    .zip(db.par_chunks_exact(rows))
+                    .for_each(|(dst, col)| {
+                        // SAFETY: AVX-512F/DQ verified above; slices have equal length `rows`.
+                        *dst = unsafe { u16_dot_avx512dq(col, query) } & mask;
+                    });
+                return Ok(());
+            }
+
+            out.par_iter_mut()
+                .zip(db.par_chunks_exact(rows))
+                .for_each(|(dst, col)| {
+                    // SAFETY: AVX-512F verified above; slices have equal length `rows`.
+                    *dst = unsafe { u16_dot_avx512f(col, query) } & mask;
+                });
+            Ok(())
+        }
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = mask;
+            unreachable!("U16Avx512Kernel::is_supported() is always false off x86_64");
+        }
+    }
+
     fn multiply_query(
         &self,
         rlwe: &inspiring::RlweParams,
@@ -103,6 +183,159 @@ impl FirstDimKernel<u16> for U16Avx512Kernel {
                 }
             });
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+const VNNI_WINDOW_ROWS: usize = 65536;
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(VNNI_WINDOW_ROWS as i64 * 255 * 128 <= i32::MAX as i64);
+
+/// Signed radix-256 digits in a single flat buffer `[kept_limbs * words.len()]`,
+/// pre-skipping shared all-zero low byte planes before allocating.
+#[cfg(target_arch = "x86_64")]
+fn byte_digits_flat(words: &[u64], q: u64) -> (Vec<i8>, usize, usize) {
+    let limbs = (q.trailing_zeros() as usize).div_ceil(8);
+    let or_all = words.iter().fold(0u64, |acc, &x| acc | x);
+    let skip = ((or_all.trailing_zeros() as usize) / 8).min(limbs - 1);
+    let kept = limbs - skip;
+    let n = words.len();
+    let mut digits = vec![0i8; kept * n];
+    for (i, &word) in words.iter().enumerate() {
+        let mut x = word >> (8 * skip);
+        for j in 0..kept {
+            digits[j * n + i] = x as u8 as i8;
+            x = (x + 128) >> 8;
+        }
+    }
+    (digits, kept, skip)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq,avx512bw,avx512vnni")]
+unsafe fn u16_dot_vnni<const L: usize>(
+    a: &[u16],
+    b: &[u64],
+    digits: &[i8],
+    base: u32,
+    q_bits: u32,
+) -> u64 {
+    use std::arch::x86_64::{
+        _mm512_castsi256_si512, _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32, _mm512_inserti64x4,
+        _mm512_loadu_si512, _mm512_reduce_add_epi32, _mm512_setzero_si512, _mm512_srli_epi16,
+    };
+
+    let n = a.len();
+    let end = n / 64 * 64;
+    let mut result = 0u64;
+    // Each window sums at most VNNI_WINDOW_ROWS * 255 * 128 <= i32::MAX,
+    // keeping even the horizontal lane reduction strictly inside signed i32.
+    for start in (0..end).step_by(VNNI_WINDOW_ROWS) {
+        let stop = (start + VNNI_WINDOW_ROWS).min(end);
+        let mut low = [_mm512_setzero_si512(); L];
+        let mut high = [_mm512_setzero_si512(); L];
+        for i in (start..stop).step_by(64) {
+            // SAFETY: whole 64-element groups inside equal-length slices; `digits` has `L * n` entries.
+            unsafe {
+                let x0 = _mm512_loadu_si512(a.as_ptr().add(i).cast());
+                let x1 = _mm512_loadu_si512(a.as_ptr().add(i + 32).cast());
+                let lo = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(_mm512_cvtepi16_epi8(x0)),
+                    _mm512_cvtepi16_epi8(x1),
+                );
+                let hi = _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(_mm512_cvtepi16_epi8(_mm512_srli_epi16::<8>(x0))),
+                    _mm512_cvtepi16_epi8(_mm512_srli_epi16::<8>(x1)),
+                );
+                for j in 0..L {
+                    let y = _mm512_loadu_si512(digits.as_ptr().add(j * n + i).cast());
+                    low[j] = _mm512_dpbusd_epi32(low[j], lo, y);
+                    if base + 8 * j as u32 + 8 < q_bits {
+                        high[j] = _mm512_dpbusd_epi32(high[j], hi, y);
+                    }
+                }
+            }
+        }
+        for j in 0..L {
+            let l = _mm512_reduce_add_epi32(low[j]) as i64 as u64;
+            let shift = base + 8 * j as u32;
+            result = result.wrapping_add(l.wrapping_shl(shift));
+            if shift + 8 < q_bits {
+                let h = _mm512_reduce_add_epi32(high[j]) as i64 as u64;
+                result = result.wrapping_add(h.wrapping_shl(shift + 8));
+            }
+        }
+    }
+    a[end..].iter().zip(&b[end..]).fold(result, |s, (&x, &y)| {
+        s.wrapping_add(u64::from(x).wrapping_mul(y))
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512dq")]
+unsafe fn u16_dot_avx512dq(a: &[u16], b: &[u64]) -> u64 {
+    use std::arch::x86_64::{
+        _mm512_add_epi64, _mm512_cvtepu16_epi64, _mm512_loadu_si512, _mm512_mullo_epi64,
+        _mm512_setzero_si512, _mm512_storeu_si512, _mm_loadu_si128,
+    };
+
+    let end = a.len() / 32 * 32;
+    let mut sums = [_mm512_setzero_si512(); 4];
+    for i in (0..end).step_by(32) {
+        for (j, sum) in sums.iter_mut().enumerate() {
+            // SAFETY: i + 32 <= both slice lengths; loads are unaligned.
+            unsafe {
+                let x = _mm512_cvtepu16_epi64(_mm_loadu_si128(a.as_ptr().add(i + j * 8).cast()));
+                let y = _mm512_loadu_si512(b.as_ptr().add(i + j * 8).cast());
+                *sum = _mm512_add_epi64(*sum, _mm512_mullo_epi64(x, y));
+            }
+        }
+    }
+    let sum = _mm512_add_epi64(
+        _mm512_add_epi64(sums[0], sums[1]),
+        _mm512_add_epi64(sums[2], sums[3]),
+    );
+    let mut words = [0u64; 8];
+    // SAFETY: `words` holds exactly one 512-bit vector.
+    unsafe {
+        _mm512_storeu_si512(words.as_mut_ptr().cast(), sum);
+    }
+    let tail = a[end..].iter().zip(&b[end..]).fold(0u64, |s, (&x, &y)| {
+        s.wrapping_add(u64::from(x).wrapping_mul(y))
+    });
+    words.into_iter().fold(tail, u64::wrapping_add)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn u16_dot_avx512f(a: &[u16], b: &[u64]) -> u64 {
+    use std::arch::x86_64::{
+        __m512i, _mm512_add_epi64, _mm512_cvtepu16_epi64, _mm512_loadu_si512, _mm512_mul_epu32,
+        _mm512_setzero_si512, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_storeu_si512,
+        _mm_loadu_si128,
+    };
+
+    let end = a.len() / 8 * 8;
+    let mut total_lo = _mm512_setzero_si512();
+    let mut total_hi = _mm512_setzero_si512();
+    for i in (0..end).step_by(8) {
+        // SAFETY: i + 8 <= both slice lengths; loads are unaligned.
+        unsafe {
+            let y = _mm512_loadu_si512(b.as_ptr().add(i).cast::<__m512i>());
+            let x = _mm512_cvtepu16_epi64(_mm_loadu_si128(a.as_ptr().add(i).cast()));
+            total_lo = _mm512_add_epi64(total_lo, _mm512_mul_epu32(y, x));
+            total_hi = _mm512_add_epi64(total_hi, _mm512_mul_epu32(_mm512_srli_epi64::<32>(y), x));
+        }
+    }
+    let combined = _mm512_add_epi64(total_lo, _mm512_slli_epi64::<32>(total_hi));
+    let mut words = [0u64; 8];
+    // SAFETY: `words` holds exactly one 512-bit vector.
+    unsafe {
+        _mm512_storeu_si512(words.as_mut_ptr().cast(), combined);
+    }
+    let tail = a[end..].iter().zip(&b[end..]).fold(0u64, |s, (&x, &y)| {
+        s.wrapping_add(u64::from(x).wrapping_mul(y))
+    });
+    words.into_iter().fold(tail, u64::wrapping_add)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -269,5 +502,71 @@ mod tests {
         );
 
         assert_eq!(avx512, chunked);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn direct_power_of_two_helpers_match_u128_oracle() {
+        let rows_cases = [1usize, 7, 8, 31, 32, 63, 64, 65, 257];
+        for rows in rows_cases {
+            let col: Vec<u16> = (0..rows).map(|i| (i * 257 + 65535) as u16).collect();
+            for q_bits in [1u32, 8, 16, 24, 32, 48, 54, 56, 63] {
+                let q = 1u64 << q_bits;
+                let mask = q - 1;
+                for shift in [0u32, 10, 26] {
+                    let query: Vec<u64> = (0..rows)
+                        .map(|i| {
+                            if shift >= q_bits {
+                                0
+                            } else {
+                                ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) << shift) & mask
+                            }
+                        })
+                        .collect();
+                    let expected = (col
+                        .iter()
+                        .zip(&query)
+                        .map(|(&a, &b)| u128::from(a) * u128::from(b))
+                        .sum::<u128>()
+                        % u128::from(q)) as u64;
+
+                    if std::is_x86_feature_detected!("avx512f") {
+                        // SAFETY: avx512f checked; equal-length slices.
+                        let got = unsafe { super::u16_dot_avx512f(&col, &query) } & mask;
+                        assert_eq!(got, expected, "avx512f rows={rows} q_bits={q_bits}");
+                    }
+                    if std::is_x86_feature_detected!("avx512f")
+                        && std::is_x86_feature_detected!("avx512dq")
+                    {
+                        // SAFETY: avx512f+dq checked; equal-length slices.
+                        let got = unsafe { super::u16_dot_avx512dq(&col, &query) } & mask;
+                        assert_eq!(got, expected, "avx512dq rows={rows} q_bits={q_bits}");
+                    }
+                    if q_bits <= 56
+                        && std::is_x86_feature_detected!("avx512f")
+                        && std::is_x86_feature_detected!("avx512dq")
+                        && std::is_x86_feature_detected!("avx512bw")
+                        && std::is_x86_feature_detected!("avx512vnni")
+                    {
+                        let (digits, kept, skip) = super::byte_digits_flat(&query, q);
+                        let base = 8 * skip as u32;
+                        // SAFETY: VNNI features checked; equal-length slices and flat digits.
+                        let got = unsafe {
+                            match kept {
+                                1 => super::u16_dot_vnni::<1>(&col, &query, &digits, base, q_bits),
+                                2 => super::u16_dot_vnni::<2>(&col, &query, &digits, base, q_bits),
+                                3 => super::u16_dot_vnni::<3>(&col, &query, &digits, base, q_bits),
+                                4 => super::u16_dot_vnni::<4>(&col, &query, &digits, base, q_bits),
+                                5 => super::u16_dot_vnni::<5>(&col, &query, &digits, base, q_bits),
+                                6 => super::u16_dot_vnni::<6>(&col, &query, &digits, base, q_bits),
+                                7 => super::u16_dot_vnni::<7>(&col, &query, &digits, base, q_bits),
+                                _ => unreachable!(),
+                            }
+                        } & mask;
+                        assert_eq!(got, expected, "vnni rows={rows} q_bits={q_bits}");
+                    }
+                }
+            }
+        }
     }
 }
